@@ -18,36 +18,58 @@ jobs:
 
       - name: creds
         run: |
+          set +e
           K=$(printf '%s' "${{ secrets.KAGGLE_KEY }}" | tr -d '[:space:]')
-          U=$(printf '%s' "${{ secrets.KAGGLE_USERNAME }}" | tr -d '[:space:]')
-          mkdir -p ~/.kaggle
-          printf '{"username":"%s","key":"%s"}' "$U" "$K" > ~/.kaggle/kaggle.json
-          chmod 600 ~/.kaggle/kaggle.json
-          echo "KAGGLE_USERNAME=$U" >> "$GITHUB_ENV"
           echo "KAGGLE_KEY=$K" >> "$GITHUB_ENV"
-          echo "--- whoami via token"
-          curl -s --max-time 30 -H "Authorization: Bearer $K" \
+          timeout 150 pip install -q --upgrade kaggle >/dev/null 2>&1
+          OWNER=$(curl -s --max-time 30 -H "Authorization: Bearer $K" \
             "https://www.kaggle.com/api/v1/kernels/list?pageSize=10" \
-            | grep -o '"ref":"[^"]*"' | head -10
-          echo "--- end"
+            | grep -o '"ref":"[^"]*"' | head -1 | cut -d'"' -f4 | cut -d/ -f1)
+          [ -n "$OWNER" ] || OWNER="dennis6886"
+          echo "$OWNER" > owner.txt
+          echo "KAGGLE_USERNAME=$OWNER" >> "$GITHUB_ENV"
+          echo "owner=$OWNER"
+          mkdir -p ~/.kaggle
+          printf '{"username":"%s","key":"%s"}' "$OWNER" "$K" > ~/.kaggle/kaggle.json
+          chmod 600 ~/.kaggle/kaggle.json
+          timeout 60 kaggle kernels list -m --page-size 2 2>&1 | head -5
+          exit 0
 
       - name: build
         run: |
-          set -u
+          set +e
           mkdir -p kx
+          OWNER=$(cat owner.txt)
+          SLUG="$OWNER/pherc1203-w1"
           curl -sSfL --max-time 60 -o kx/run.py \
             https://raw.githubusercontent.com/Jonathan8520/vesuvius-ink-adapt/main/kaggle/vesuvius_pherc1203_sweep.py
-          wc -l kx/run.py
+          printf '{"id":"%s","title":"pherc1203 sweep","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true}' "$SLUG" > kx/kernel-metadata.json
           : > push.log
-          OWNER=$(curl -s --max-time 30 -H "Authorization: Bearer $KAGGLE_KEY" \
-            "https://www.kaggle.com/api/v1/kernels/list?pageSize=10" \
-            | grep -o '"ref":"[^"]*"' | head -1 | cut -d'"' -f4 | cut -d/ -f1)
-          [ -n "${OWNER:-}" ] || OWNER="$KAGGLE_USERNAME"
-          echo "owner=$OWNER"
-          try_push() {
-            SLUG="$1"
-            F=$(printf '%s' "$SLUG" | tr '/' '_')
-            python - "$SLUG" <<'PY' > kx/body.json
+
+          echo "A: cli"
+          timeout 240 kaggle kernels push -p kx >> push.log 2>&1
+          grep -qi 'success' push.log && { echo "$SLUG" > ref.txt; echo yes > push_ok; }
+
+          if [ ! -f push_ok ]; then
+            echo "B: curl id"
+            python - "$SLUG" <<'PY' > kx/b1.json
+          import json,sys
+          print(json.dumps({"id":sys.argv[1],"title":"pherc1203 sweep",
+            "text":open('kx/run.py').read(),"language":"python","kernelType":"script",
+            "isPrivate":True,"enableGpu":True,"enableInternet":True,
+            "datasetDataSources":[],"competitionDataSources":[],
+            "kernelDataSources":[],"categoryIds":[]}))
+          PY
+            C=$(curl -sS --max-time 150 -o b1.out -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $KAGGLE_KEY" -H "Content-Type: application/json" \
+              --data-binary @kx/b1.json https://www.kaggle.com/api/v1/kernels/push)
+            echo "B -> $C"; cat b1.out >> push.log; echo >> push.log
+            [ "$C" = "200" ] && { echo "$SLUG" > ref.txt; echo yes > push_ok; }
+          fi
+
+          if [ ! -f push_ok ]; then
+            echo "C: curl slug"
+            python - "$SLUG" <<'PY' > kx/b2.json
           import json,sys
           print(json.dumps({"slug":sys.argv[1],"newTitle":"pherc1203 sweep",
             "text":open('kx/run.py').read(),"language":"python","kernelType":"script",
@@ -55,46 +77,46 @@ jobs:
             "datasetDataSources":[],"competitionDataSources":[],
             "kernelDataSources":[],"categoryIds":[]}))
           PY
-            C=$(curl -sS --max-time 150 -o "push_$F.body" -w "%{http_code}" \
-              -X POST -H "Authorization: Bearer $KAGGLE_KEY" \
-              -H "Content-Type: application/json" --data-binary @kx/body.json \
-              https://www.kaggle.com/api/v1/kernels/push) || C="000"
-            echo "push $SLUG -> $C"
-            cat "push_$F.body" >> push.log 2>/dev/null || true
-            echo >> push.log
-            case "$C" in
-              200)
-                R=$(grep -o '"ref":"[^"]*"' "push_$F.body" | head -1 | cut -d'"' -f4 || true)
-                echo "${R:-$SLUG}" > ref.txt
-                echo yes > push_ok
-                return 0 ;;
-            esac
-            return 1
-          }
-          try_push "$OWNER/pherc1203-w1" || try_push "$OWNER/pherc1203-sweep-$(date +%m%d%H%M)"
-          head -c 800 push.log; echo
+            C=$(curl -sS --max-time 150 -o b2.out -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $KAGGLE_KEY" -H "Content-Type: application/json" \
+              --data-binary @kx/b2.json https://www.kaggle.com/api/v1/kernels/push)
+            echo "C -> $C"; cat b2.out >> push.log; echo >> push.log
+            [ "$C" = "200" ] && { echo "$SLUG" > ref.txt; echo yes > push_ok; }
+          fi
+
+          if [ ! -f push_ok ]; then
+            echo "D: cli fresh slug"
+            printf '{"id":"%s/pherc1203-%s","title":"pherc1203 sweep","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true}' "$OWNER" "$(date +%H%M%S)" > kx/kernel-metadata.json
+            timeout 240 kaggle kernels push -p kx >> push.log 2>&1
+            grep -qi 'success' push.log && { echo "$OWNER/pherc1203-$(date +%H%M%S)" > ref.txt; echo yes > push_ok; }
+          fi
+
           [ -f push_ok ] || echo no > push_ok
+          echo "--- push.log ---"; head -c 1200 push.log; echo
+          exit 0
 
       - name: wait
         if: ${{ hashFiles('push_ok') != '' }}
         continue-on-error: true
         run: |
-          set -u
+          set +e
           [ "$(cat push_ok)" = "yes" ] || { echo "push failed"; exit 0; }
           S=$(cat ref.txt)
           echo "slug=$S"
           for i in $(seq 1 330); do
-            j=$(curl -sS --max-time 30 -H "Authorization: Bearer $KAGGLE_KEY" \
-                "https://www.kaggle.com/api/v1/kernels/$S" || echo '{}')
-            if printf '%s' "$j" | grep -q 'Permission'; then echo "403"; break; fi
+            j=$(curl -s --max-time 30 -H "Authorization: Bearer $KAGGLE_KEY" \
+                "https://www.kaggle.com/api/v1/kernels/$S")
+            printf '%s' "$j" | grep -q 'Permission' && { echo "403"; break; }
             st=$(printf '%s' "$j" | grep -o '"status":"[^"]*"' | head -1)
             echo "[$i] ${st:-nostatus}"
             case "$st" in *complete*|*error*|*cancel*) break;; esac
             sleep 60
           done
           mkdir -p ko
-          curl -sS --max-time 400 -L -H "Authorization: Bearer $KAGGLE_KEY" -o ko/out.zip \
-            "https://www.kaggle.com/api/v1/kernels/output/$S" || true
+          timeout 400 kaggle kernels output "$S" -p ko >/dev/null 2>&1
+          [ -s ko/resume.json ] || curl -sS --max-time 400 -L \
+            -H "Authorization: Bearer $KAGGLE_KEY" -o ko/out.zip \
+            "https://www.kaggle.com/api/v1/kernels/output/$S"
           python - <<'PY'
           import zipfile, os
           p='ko/out.zip'
@@ -103,16 +125,17 @@ jobs:
               except Exception as e: print('unzip',e)
           print(sorted(os.listdir('ko'))[:20])
           PY
+          exit 0
 
       - name: commit
         if: always()
         run: |
+          set +e
           mkdir -p out
-          cp push.log out/ 2>/dev/null || true
-          cp ref.txt out/ 2>/dev/null || true
-          cp ko/resume.json out/ 2>/dev/null || true
-          cp ko/index_PHerc1203.png out/ 2>/dev/null || true
-          find ko -name planche.png -exec sh -c 'cp "$1" "out/planche_$(basename $(dirname "$1"))".png' _ {} \; 2>/dev/null || true
+          for f in push.log ref.txt owner.txt ko/resume.json ko/index_PHerc1203.png; do
+            [ -e "$f" ] && cp "$f" out/ 2>/dev/null
+          done
+          find ko -name planche.png -exec sh -c 'cp "$1" "out/planche_$(basename $(dirname "$1"))".png' _ {} \; 2>/dev/null
           python - <<'PY'
           import json, os
           rows=[]
@@ -128,15 +151,18 @@ jobs:
           if rows: json.dump(rows,open('out/RANK.json','w'),indent=1)
           print(len(rows),'surfaces ranked')
           PY
-          git config user.name unwrap && git config user.email unwrap@local
-          git add -A out && git commit -m "unit ${{ inputs.unit }}" || true
-          git push || { sleep 10; git pull --rebase --autostash && git push; }
+          git config user.name unwrap; git config user.email unwrap@local
+          git add -A out; git commit -m "unit ${{ inputs.unit }}"
+          git push || { sleep 10; git pull --rebase --autostash; git push; }
+          exit 0
 
       - name: dispatch
         if: always()
         run: |
-          [ "$(cat push_ok 2>/dev/null || echo no)" = "yes" ] || { echo "no dispatch"; exit 0; }
+          set +e
+          [ "$(cat push_ok 2>/dev/null)" = "yes" ] || { echo "no dispatch"; exit 0; }
           curl -sS --max-time 30 -X POST -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/unit.yml/dispatches" \
-            -d "{\"ref\":\"main\",\"inputs\":{\"unit\":\"W2\"}}" || true
+            -d "{\"ref\":\"main\",\"inputs\":{\"unit\":\"W2\"}}"
+          exit 0
