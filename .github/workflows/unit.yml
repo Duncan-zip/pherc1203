@@ -39,7 +39,6 @@ jobs:
             https://raw.githubusercontent.com/Jonathan8520/vesuvius-ink-adapt/main/kaggle/vesuvius_pherc1203_sweep.py
           wc -l kx/run.py
           : > push.log
-          # owner from the token, not from the secret
           OWNER=$(curl -s --max-time 30 -H "Authorization: Bearer $KAGGLE_KEY" \
             "https://www.kaggle.com/api/v1/kernels/list?pageSize=10" \
             | grep -o '"ref":"[^"]*"' | head -1 | cut -d'"' -f4 | cut -d/ -f1)
@@ -47,6 +46,7 @@ jobs:
           echo "owner=$OWNER"
           try_push() {
             SLUG="$1"
+            F=$(printf '%s' "$SLUG" | tr '/' '_')
             python - "$SLUG" <<'PY' > kx/body.json
           import json,sys
           print(json.dumps({"slug":sys.argv[1],"newTitle":"pherc1203 sweep",
@@ -55,20 +55,20 @@ jobs:
             "datasetDataSources":[],"competitionDataSources":[],
             "kernelDataSources":[],"categoryIds":[]}))
           PY
-            C=$(curl -sS --max-time 150 -o "push.$SLUG.tmp" -w "%{http_code}" \
+            C=$(curl -sS --max-time 150 -o "push_$F.body" -w "%{http_code}" \
               -X POST -H "Authorization: Bearer $KAGGLE_KEY" \
               -H "Content-Type: application/json" --data-binary @kx/body.json \
-              https://www.kaggle.com/api/v1/kernels/push || echo 000)
+              https://www.kaggle.com/api/v1/kernels/push) || C="000"
             echo "push $SLUG -> $C"
-            cat "push.$SLUG.tmp" >> push.log 2>/dev/null || true
+            cat "push_$F.body" >> push.log 2>/dev/null || true
             echo >> push.log
-            if [ "$C" = "200" ]; then
-              echo "$SLUG" > ref.txt
-              R=$(grep -o '"ref":"[^"]*"' "push.$SLUG.tmp" | head -1 | cut -d'"' -f4 || true)
-              [ -n "${R:-}" ] && echo "$R" > ref.txt
-              echo yes > push_ok
-              return 0
-            fi
+            case "$C" in
+              200)
+                R=$(grep -o '"ref":"[^"]*"' "push_$F.body" | head -1 | cut -d'"' -f4 || true)
+                echo "${R:-$SLUG}" > ref.txt
+                echo yes > push_ok
+                return 0 ;;
+            esac
             return 1
           }
           try_push "$OWNER/pherc1203-w1" || try_push "$OWNER/pherc1203-sweep-$(date +%m%d%H%M)"
