@@ -1,0 +1,124 @@
+name: unit
+on:
+  workflow_dispatch:
+    inputs:
+      unit:      { default: "W1" }
+      surfaces:  { default: "auto" }
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: unit-${{ github.event.inputs.unit }}
+  cancel-in-progress: false
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: creds
+        run: |
+          mkdir -p ~/.kaggle
+          printf '{"username":"%s","key":"%s"}' "${{ secrets.KAGGLE_USERNAME }}" "${{ secrets.KAGGLE_KEY }}" > ~/.kaggle/kaggle.json
+          chmod 600 ~/.kaggle/kaggle.json
+          pip install -q kaggle numpy pillow
+      - name: pipeline
+        run: |
+          git clone --depth 1 https://github.com/Jonathan8520/vesuvius-ink-adapt work
+          pip install -q -r work/requirements.txt
+      - name: pick
+        run: |
+          python - <<'PY'
+          import os, json, subprocess
+          ids = sorted(os.listdir('work') and [])  # placeholder
+          listed = subprocess.run(['bash','-c',
+            "curl -s 'https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/?list-type=2&prefix=PHerc1203/segments/raw/&delimiter=/' | grep -o 'auto_grown_[0-9]*' | sort -u"],
+            capture_output=True, text=True).stdout.split()
+          done = {f[:-5] for f in os.listdir('out')} if os.path.isdir('out') else set()
+          want = [s for s in listed if s not in done]
+          sel = want[:3]
+          json.dump(sel, open('surfaces.json','w'))
+          print('selected', sel)
+          PY
+      - name: kernel
+        run: |
+          mkdir -p kx
+          cp surfaces.json kx/
+          cp -r work kx/work
+          cat > kx/run.py <<'PY'
+          import os, sys, json, numpy as np
+          sys.path.insert(0, 'work')
+          from vesuvius_ink_adapt import core
+          from PIL import Image
+          VOL = "PHerc1203/volumes/20250820131727-9.362um-1.2m-113keV-masked.zarr/0/"
+          SURFS = json.load(open('surfaces.json'))
+          vol = core.RemoteVolume(VOL)
+          model = core.load_model("s43-20k")
+          P, MAXP = 1280, 6
+          res = {}
+          for sid in SURFS:
+              try:
+                  g, valid, scale, meta = core.load_tifxyz(f"PHerc1203/segments/raw/{sid}/")
+                  ys, xs = np.where(valid)
+                  if len(ys) < P*P//4: continue
+                  y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+                  rec = []
+                  for k in range(MAXP):
+                      py = y0 + (k % 3) * max(1,(y1-y0-P)//2)
+                      px = x0 + (k // 3) * max(1,(x1-x0-P)//2)
+                      s = core.render(g, valid, scale, vol, roi=(py, py+P, px, px+P))
+                      f, _ = core.infer(s, model, start=6, reverse=False)
+                      r, _ = core.infer(s, model, start=6, reverse=True)
+                      m = f.ravel(); sc = float(np.sort(m)[-2000:].mean())
+                      rev = float(np.sort(r.ravel())[-2000:].mean())
+                      rec.append({"patch":[int(py),int(px)],"score":sc,"rev":rev,
+                                  "drop":(sc-rev)/max(sc,1e-6)})
+                      Image.fromarray((f*255).astype(np.uint8)).save(f"out_{sid}_{k}.png")
+                  res[sid] = rec
+              except Exception as e:
+                  res[sid] = [{"err":str(e)[:200]}]
+          json.dump(res, open('scores.json','w'))
+          print(json.dumps({k:(v[0] if v else {}) for k,v in res.items()}, indent=1))
+          PY
+          printf '{"id":"%s/pherc1203","title":"pherc1203 sweep","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true}' "${{ secrets.KAGGLE_USERNAME }}" > kx/kernel-metadata.json
+          cd kx && zip -qr ../kx.zip . && cd ..
+          kaggle kernels push -p kx
+      - name: wait
+        run: |
+          ID="${{ secrets.KAGGLE_USERNAME }}/pherc1203"
+          for i in $(seq 1 300); do
+            s=$(kaggle kernels status "$ID" 2>&1 | tr -d '\n')
+            echo "$s"
+            case "$s" in *complete*|*error*|*cancel*) break;; esac
+            sleep 60
+          done
+          mkdir -p kxout && kaggle kernels output "$ID" -p kxout
+      - name: commit
+        run: |
+          mkdir -p out
+          cp kxout/scores.json "out/${{ github.event.inputs.unit }}.json" 2>/dev/null || true
+          cp kxout/out_*.png out/ 2>/dev/null || true
+          python - <<'PY'
+          import json, glob, os
+          r = {}
+          for f in glob.glob('out/*.json'):
+              try: r.update(json.load(open(f)))
+              except: pass
+          rows = [(s,p.get('score',0),p.get('drop',9),p.get('patch')) for s,ps in r.items() for p in ps if 'score' in p]
+          rows.sort(key=lambda t:-t[1])
+          json.dump([{"surf":a,"score":b,"drop":c,"patch":d} for a,b,c,d in rows[:50]], open('out/RANK.json','w'), indent=1)
+          print(len(rows),'patches ranked')
+          PY
+          git config user.name unwrap && git config user.email unwrap@local
+          git add -A out && git commit -m "unit ${{ github.event.inputs.unit }}" || true
+          git push
+      - name: dispatch
+        run: |
+          n=$(( $(printf '%s' "${{ github.event.inputs.unit }}" | tr -dc 0-9) + 1 ))
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/unit.yml/dispatches" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"unit\":\"W$n\",\"surfaces\":\"auto\"}}"
