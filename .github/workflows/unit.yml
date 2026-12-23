@@ -21,95 +21,61 @@ jobs:
           mkdir -p ~/.kaggle
           printf '{"username":"%s","key":"%s"}' "${{ secrets.KAGGLE_USERNAME }}" "${{ secrets.KAGGLE_KEY }}" > ~/.kaggle/kaggle.json
           chmod 600 ~/.kaggle/kaggle.json
-          case "${{ secrets.KAGGLE_KEY }}" in KGAT_*) echo "KAGGLE_API_TOKEN=${{ secrets.KAGGLE_KEY }}" >> "$GITHUB_ENV";; esac
-          python -m pip install -q --upgrade "kaggle>=1.7"
-          kaggle kernels list -m -p 1 >/dev/null 2>&1 && echo "auth OK" || { echo "::error::kaggle auth failed"; exit 1; }
+          echo "KAGGLE_USERNAME=${{ secrets.KAGGLE_USERNAME }}" >> "$GITHUB_ENV"
+          echo "KAGGLE_KEY=${{ secrets.KAGGLE_KEY }}" >> "$GITHUB_ENV"
+          echo "KAGGLE_API_TOKEN=${{ secrets.KAGGLE_KEY }}" >> "$GITHUB_ENV"
+          python -m pip install -q --upgrade kaggle 2>/dev/null || pip install -q --upgrade kaggle-cli 2>/dev/null || true
+          echo "--- cli version"; kaggle --version 2>&1 || true
+          echo "--- bearer probe"
+          curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer ${{ secrets.KAGGLE_KEY }}" https://www.kaggle.com/api/v1/kernels/list?pageSize=1 || true
+          echo "--- basic probe"
+          curl -s -o /dev/null -w "%{http_code}\n" -u "${{ secrets.KAGGLE_USERNAME }}:${{ secrets.KAGGLE_KEY }}" https://www.kaggle.com/api/v1/kernels/list?pageSize=1 || true
+          echo "--- cli probe"; kaggle kernels list -m --page-size 1 2>&1 | head -10 || true
+          echo "--- end (non fatal)"
 
       - name: build
         run: |
           set -u
           mkdir -p kx
-          if [ "${{ inputs.unit }}" = "W1" ]; then
-            curl -sSfL -o kx/run.py https://raw.githubusercontent.com/Jonathan8520/vesuvius-ink-adapt/main/kaggle/vesuvius_pherc1203_sweep.py
-            echo '{"TIME_BUDGET_S":"18000"}' > kx/kernel-metadata-env.json
-            printf '{"id":"%s/pherc1203-w1","title":"pherc1203 coarse sweep","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true,"dataset_sources":[],"competition_sources":[],"kernel_sources":[]}' "${{ secrets.KAGGLE_USERNAME }}" > kx/kernel-metadata.json
-          else
-            curl -sSfL -o kx/run.py https://raw.githubusercontent.com/Jonathan8520/vesuvius-ink-adapt/main/vesuvius_ink_adapt/core.py
-            cat >> kx/run.py <<'PY'
-          # ---- stage fine : rendu sur la bande 2.403 um des meilleures zones ----
-          import os, json, sys, traceback
-          import numpy as np
-          from PIL import Image
-          sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-          OUT = "/kaggle/working"; os.makedirs(OUT, exist_ok=True)
-          FINE = "PHerc1203/volumes/20260319130212-2.403um-0.2m-77keV-masked.zarr/0/"
-          Z0, R = 7937, 6844 / 26493.0
-          OFF = [int(round(o / R)) for o in range(-14, 14)]
-          rank = json.load(open('RANK.json'))[:5]
-          vol = RemoteVolume(FINE, max_chunks=1200)
-          model = load_model("s43-20k")
-          res = {}
-          for item in rank:
-              sid, (py, px) = item['surf'], item['patch']
-              try:
-                  g, valid, scale, meta = load_tifxyz(f"PHerc1203/segments/raw/{sid}/")
-                  zc = g[..., 2][valid]
-                  z0f = (float(zc.min()) - Z0) * R
-                  if not (0 < z0f < vol.shape[0]): res[sid] = {'err': 'hors bande'}; continue
-                  g2 = g.copy(); g2[..., 0] *= R; g2[..., 1] *= R; g2[..., 2] = (g2[..., 2] - Z0) * R
-                  v = render(g2, valid, scale * R, vol, offsets=OFF, roi=(py, px, py + 1280, px + 1280))
-                  if not v.any(): res[sid] = {'err': 'rendu vide'}; continue
-                  mask = v[len(OFF) // 2] > 0
-                  f, _ = infer(v, model, 6, False); r, _ = infer(v, model, 6, True)
-                  sc = float(np.sort(f[mask])[-2000:].mean()) if mask.any() else 0.0
-                  rv = float(np.sort(r[mask])[-2000:].mean()) if mask.any() else 0.0
-                  res[sid] = {'score': sc, 'rev': rv, 'drop': (sc - rv) / max(sc, 1e-6), 'patch': [py, px]}
-                  Image.fromarray((np.clip((f - .25) / .5, 0, 1) * 255 * mask).astype(np.uint8)).save(f"{OUT}/fine_{sid}_dir.png")
-                  Image.fromarray((np.clip((r - .25) / .5, 0, 1) * 255 * mask).astype(np.uint8)).save(f"{OUT}/fine_{sid}_inv.png")
-              except Exception:
-                  res[sid] = {'err': traceback.format_exc()[-300:]}
-          json.dump(res, open(f"{OUT}/fine.json", 'w'), indent=1)
-          print(json.dumps(res, indent=1)[:4000])
-          PY
-            printf '{"id":"%s/pherc1203-w2","title":"pherc1203 fine","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true}' "${{ secrets.KAGGLE_USERNAME }}" > kx/kernel-metadata.json
-          fi
-          kaggle kernels push -p kx || { sleep 20; kaggle kernels push -p kx; }
+          curl -sSfL -o kx/run.py https://raw.githubusercontent.com/Jonathan8520/vesuvius-ink-adapt/main/kaggle/vesuvius_pherc1203_sweep.py
+          printf '{"id":"%s/pherc1203-w1","title":"pherc1203 coarse sweep","code_file":"run.py","language":"python","kernel_type":"script","is_private":true,"enable_gpu":true,"enable_internet":true}' "${{ secrets.KAGGLE_USERNAME }}" > kx/kernel-metadata.json
+          kaggle kernels push -p kx 2>&1 | tee push.log
+          echo "exit=$?"
 
       - name: wait
         continue-on-error: true
         run: |
-          ID="${{ secrets.KAGGLE_USERNAME }}/pherc1203-${{ inputs.unit }}"
-          ID=$(echo "$ID" | tr 'A-Z' 'a-z')
+          ID="${{ secrets.KAGGLE_USERNAME }}/pherc1203-w1"
           for i in $(seq 1 330); do
             s=$(kaggle kernels status "$ID" 2>&1 | tr -d '\n')
             echo "[$i] $s"
             case "$s" in *complete*|*error*|*cancel*) break;; esac
             sleep 60
           done
-          mkdir -p ko && kaggle kernels output "$ID" -p ko || true
-          du -sh ko || true
+          mkdir -p ko && kaggle kernels output "$ID" -p ko 2>&1 | tail -5 || true
+          du -sh ko 2>/dev/null || true
 
       - name: commit
         if: always()
         run: |
           mkdir -p out
+          cp push.log out/ 2>/dev/null || true
           cp ko/resume.json out/ 2>/dev/null || true
-          cp ko/fine.json out/ 2>/dev/null || true
           cp ko/index_PHerc1203.png out/ 2>/dev/null || true
           find ko -name planche.png -exec sh -c 'cp "$1" "out/planche_$(basename $(dirname "$1")).png"' _ {} \; 2>/dev/null || true
           python - <<'PY'
-          import json, glob, os
+          import json, os
           rows = []
           if os.path.exists('out/resume.json'):
               for r in json.load(open('out/resume.json')):
-                  s = r.get('stats', {})
-                  if not s: continue
-                  best = max((v.get('p99', 0), k) for k, v in s.items())
-                  sup = max(v.get('part_sup_0.6', 0) for v in s.values())
+                  st = r.get('stats', {})
+                  if not st: continue
+                  best = max((v.get('p99', 0), k) for k, v in st.items())
+                  sup = max(v.get('part_sup_0.6', 0) for v in st.values())
                   rows.append({"surf": r['surface'], "p99": best[0], "cfg": best[1],
                                "sup": sup, "area_cm2": r.get('aire_cm2', 0), "patch": [0, 0]})
-              rows.sort(key=lambda t: -(t['p99'] * (1 + 50 * t['sup'])))
-              json.dump(rows, open('out/RANK.json', 'w'), indent=1)
+          rows.sort(key=lambda t: -(t['p99'] * (1 + 50 * t['sup'])))
+          if rows: json.dump(rows, open('out/RANK.json', 'w'), indent=1)
           print(len(rows), 'surfaces ranked')
           PY
           git config user.name unwrap && git config user.email unwrap@local
@@ -119,9 +85,7 @@ jobs:
       - name: dispatch
         if: always()
         run: |
-          n=$(( $(printf '%s' "${{ inputs.unit }}" | tr -dc 0-9) + 1 ))
-          [ "$n" -gt 2 ] && { echo "done"; exit 0; }
           curl -sS -X POST -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/unit.yml/dispatches" \
-            -d "{\"ref\":\"main\",\"inputs\":{\"unit\":\"W$n\"}}"
+            -d "{\"ref\":\"main\",\"inputs\":{\"unit\":\"W2\"}}" || true
